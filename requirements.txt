@@ -1,0 +1,15 @@
+python>=3.12
+mkl=2024.0.0
+numpy
+tqdm
+docopt
+pytorch>=2.1.2
+torchvision
+jax=0.4.23
+omegaconf>=2.3.1
+pydantic
+typing
+pandas
+matplotlib
+bs4
+beautifulsoup4
