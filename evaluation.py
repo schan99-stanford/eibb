@@ -249,7 +249,7 @@ def pairwise_evaluation(config, model_list, load_model_function, play_itself:boo
             rewards = simple_duplicate_evaluate(m0, m1, env_state, config)
             total_rewards = torch.cat((total_rewards, rewards))
             print("total_rewards count=", total_rewards.shape[0], "batch=", b, "average=", rewards.float().mean().item())
-        rewards_avg = rewards.float().mean().item()
+        rewards_avg = total_rewards.float().mean().item()
         print("rewards_avg", p0, p1, batch_size, rewards_avg)
         results[p0][p1] = rewards_avg
 
