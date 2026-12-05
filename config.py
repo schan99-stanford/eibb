@@ -8,6 +8,7 @@ import util
 
 # From Kita BRL open source
 KITA_RL_BEST = "./_kita_models/bridge_models/model-pretrained-rl-with-fsp.pkl"
+KITA_SL_MODEL = "./_kita_models/bridge_models/model-sl.pkl"
 # Our model immediately after SL before PPO training
 BEST_SL_EPNN = "./_sl_epnn_log/epnn_0000_202611222035/epnn_sl_params/model-epnn-sl-00399999.pt"
 
@@ -152,6 +153,7 @@ class RLConfig(CommonConfig):
     hash_size: int = 100_000
     # eval config
     num_eval_envs: int = 25000
+    max_eval_boards: int = None                 # None to use every board
     eval_opp_activation: str = "relu"
     eval_opp_model_type: Literal["DeepMind", "FAIR"] = "DeepMind"
     eval_opp_model_path: str = KITA_RL_BEST                              # Pickle RL model from Kita (1.24 IMPs/b)
@@ -179,12 +181,14 @@ class RLConfig(CommonConfig):
     num_prioritized_envs: int = 100
 
     # GAE config
-    gamma: float = 1                # Kita: 1
-    gae_lambda: float = 0.95        # Kita: 0.95
+    gamma: float = 1                            # Kita: 1
+    gae_lambda: float = 0.95                    # Kita: 0.95
     # loss config
-    clip_eps: float = 0.2           # Kita: 0.2
-    ent_coef: float = 0.2           # Kita: 0.001 * entropy
-    vf_coef: float = 0.2            # Kita: 0.5 * value_loss
+    clip_eps: float = 0.2                       # Kita: 0.2
+    ent_coef: float = 0.2                      # Kita: 0.001 * entropy
+    vf_coef: float = 0.2                        # Kita: 0.5 * value_loss
+    max_all_bid_pass_pct: float = None # 0.1           # aggressive bidding experiment
+    bid_pass_coef: float = 0.0 # 0.5                  # kicks in only if limit is exceeded
     # these are new experiments
     illegal_action_l2norm_coef: float = 0       # illegal_action_l2norm_coef * illegal_action_loss
     estimation_coef: float = 0.2                # estimation_coef * estimation_loss
@@ -222,7 +226,7 @@ class RLConfig(CommonConfig):
     max_approx_kl: float = 3.0 # 2.0
     max_clipflacs: float = 0.5
     max_illegal_action_loss: float = 8.
-    target_entropy: float = 0.5
+    target_entropy: float = 0.5                        # None means no target entropy regularization
     min_reward_avg: Optional[float] = None              # do not check
     model_quality_fraction: Optional[float] = None
     max_instability_causes:  Optional[float] = 0.5      # out of 6: higher -> looser
@@ -438,7 +442,7 @@ class SLPnnConfig(SLConfig):
     sl_model_file: str = None               # Pickle SL model from Kita
     pnn_activation:str = "relu"
     pnn_hidden_dim:int = 1024
-    pnn_validation_model_file:str = None
+    pnn_validation_model_file:str = KITA_SL_MODEL
 
 
 # child class can override parent class

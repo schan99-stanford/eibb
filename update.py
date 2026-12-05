@@ -6,12 +6,15 @@ import time
 import evaluation
 import util
 import sl
+from bridge_game import Calls
 
 
 def update_step(traj_batch, advantage, learner_model, runner_state, optimizer, config):
     def _update_epoch(flattened_advantage, flattened_value, flattened_target, flattened_action,
-                    flattened_log_prob, flattened_obs, flattened_legal_action_mask, flattened_pcp, flattened_partner_hand):
-        def _update_minibatch(mb_advantage, mb_value, mb_target, mb_action, mb_log_prob, mb_obs, mb_legal_action_mask, mb_pcp, mb_partner_hand):
+                    flattened_log_prob, flattened_obs, flattened_legal_action_mask, flattened_pcp, 
+                    flattened_partner_hand, flattened_is_all_pass_bid):
+        def _update_minibatch(mb_advantage, mb_value, mb_target, mb_action, mb_log_prob, mb_obs, 
+                              mb_legal_action_mask, mb_pcp, mb_partner_hand, mb_is_all_pass_bid):
             def _loss_fn():
                 def calculate_actor_loss(ratio):
                     def reward_scaling(gae):
@@ -66,7 +69,18 @@ def update_step(traj_batch, advantage, learner_model, runner_state, optimizer, c
                     total_loss, _, _ = sl.loss_enn(config, mb_pcp, None, None, mb_partner_hand, 0)
                     return total_loss/52.0
 
-                # calculate_total_loss MAIN
+                def calculate_is_all_pass_bid_loss():
+                    # pct = (mb_action == Calls.PASS).float().mean()
+                    pct = mb_is_all_pass_bid.float().mean()
+                    max_pct = config["max_all_bid_pass_pct"]
+                    if max_pct is not None:
+                        # if pct exceeds max then it is positive
+                        # if pct is below max then it is zero and ignored
+                        pct = max(0, pct - max_pct)
+                    # pct will be multipled by a positive constant to generate a loss
+                    return pct
+
+                # _loss_fn MAIN
                 # RERUN NETWORK: recalculate using the updated model
                 new_logits, new_value, _ = learner_model(mb_obs)
 
@@ -85,7 +99,6 @@ def update_step(traj_batch, advantage, learner_model, runner_state, optimizer, c
                 if (threshold is not None) and (approx_kl > threshold):
                     raise ValueError(f"approx_kl {approx_kl} exceeds threshold {threshold}")
 
-                # calculate total_loss
                 actor_loss = calculate_actor_loss(ratio)
                 threshold = config["max_actor_loss"]
                 if (threshold is not None) and (actor_loss > threshold):
@@ -99,6 +112,7 @@ def update_step(traj_batch, advantage, learner_model, runner_state, optimizer, c
                 entropy = calculate_entropy_loss(new_logits)
                 illegal_action_loss = calculate_illegal_action_loss(new_logits)
                 estimation_loss = calculate_estimation_loss()
+                bid_pass_pct = calculate_is_all_pass_bid_loss()
 
                 total_loss = (
                     actor_loss
@@ -106,6 +120,7 @@ def update_step(traj_batch, advantage, learner_model, runner_state, optimizer, c
                     - config["ent_coef"] * entropy
                     + config["illegal_action_l2norm_coef"] * illegal_action_loss
                     + config["estimation_coef"] * estimation_loss
+                    + config["bid_pass_coef"] * bid_pass_pct
                 )
 
                 # metrics for progress tracking
@@ -117,6 +132,7 @@ def update_step(traj_batch, advantage, learner_model, runner_state, optimizer, c
                     "clipflacs":    (torch.abs(ratio - 1.0) > config["clip_eps"]).to(torch.float32).mean(),
                     "illegal_action_loss":  illegal_action_loss,
                     "estimation_loss": estimation_loss,
+                    "bid_pass_pct": bid_pass_pct,
                 }
                 if any(isinstance(v, (int, float)) and math.isinf(v) for v in aux_metrics.values()):
                     print("!!!! aux_metrics has inf value", aux_metrics)
@@ -169,6 +185,7 @@ def update_step(traj_batch, advantage, learner_model, runner_state, optimizer, c
         shuffled_legal_action_mask = flattened_legal_action_mask[indices]
         shuffled_pcp = flattened_pcp[indices]
         shuffled_partner_hand = flattened_partner_hand[indices]
+        shuffled_is_all_pass_bid = flattened_is_all_pass_bid[indices]
 
         # process in multiple minibatches
         row_count = flattened_advantage.shape[0]
@@ -192,11 +209,12 @@ def update_step(traj_batch, advantage, learner_model, runner_state, optimizer, c
             mb_legal_action_mask = shuffled_legal_action_mask[start:end]
             mb_pcp = shuffled_pcp[start:end]
             mb_partner_hand = shuffled_partner_hand[start:end]
+            mb_is_all_pass_bid = shuffled_is_all_pass_bid[start:end]
 
             # Perform the update logic (Loss calculation -> Backward -> Optimizer Step)
             try:
                 aux_metrics = _update_minibatch(mb_advantage, mb_value, mb_target, mb_action, mb_log_prob, mb_obs, 
-                                                mb_legal_action_mask, mb_pcp, mb_partner_hand)
+                                                mb_legal_action_mask, mb_pcp, mb_partner_hand, mb_is_all_pass_bid)
                 if aux_metrics is not None:
                     num_minibatches += 1
                     if not epoch_metrics_sum:
@@ -234,6 +252,7 @@ def update_step(traj_batch, advantage, learner_model, runner_state, optimizer, c
     flattened_legal_action_mask = torch.stack([t.legal_action_mask for t in traj_batch]).flatten(0, 1).detach()
     flattened_pcp = torch.stack([t.pcp for t in traj_batch]).flatten(0, 1).detach()
     flattened_partner_hand = torch.stack([t.partner_hand for t in traj_batch]).flatten(0, 1).detach()
+    flattened_is_all_pass_bid = torch.stack([t.is_all_pass_bid for t in traj_batch]).flatten(0, 1).detach()
 
     print("update_step: original shape", advantage.shape, "flattened row count", flattened_advantage.shape[0])
 
@@ -241,7 +260,8 @@ def update_step(traj_batch, advantage, learner_model, runner_state, optimizer, c
     for i in range(config["update_epochs"]):
         time_1 = time.time()
         epoch_metrics = _update_epoch(flattened_advantage, flattened_value, flattened_target, flattened_action,
-                    flattened_log_prob, flattened_obs, flattened_legal_action_mask, flattened_pcp, flattened_partner_hand)
+                    flattened_log_prob, flattened_obs, flattened_legal_action_mask, flattened_pcp, 
+                    flattened_partner_hand, flattened_is_all_pass_bid)
         if epoch_metrics is not None:
             epoch_metrics_list.append(epoch_metrics)
         # util.log_time("_update_epoch", i, time_1)

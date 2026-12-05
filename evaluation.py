@@ -14,12 +14,15 @@ import inspect
 import csv
 #
 import bridge_bidding
-from config import initialize_epnn_rl_config
+from config import initialize_epnn_rl_config, DATASET_DIR
 import run
 import models
 import load_sl
 import sl
 
+DEBUG = False
+PLAY_ITSELF = False
+MODEL_ALWAYS_PASS = "ALWAYS_PASS"
 
 class Transition(NamedTuple):
     done: torch.Tensor
@@ -32,6 +35,7 @@ class Transition(NamedTuple):
     legal_action_mask: torch.Tensor
     pcp: torch.Tensor
     partner_hand: torch.Tensor
+    is_all_pass_bid: torch.Tensor
 
 def policy(logits, legal_actions, temperature=0.1, always_pass=False):
     def select_action(masked_logits):
@@ -157,9 +161,19 @@ def simple_duplicate_evaluate(actor_model, opp_model, env_state, config):
             env_state.print_history_details()
 
         rewards = env_state.rewards.clone()
+        if DEBUG:
+            print("*"*20, "run_one_table")
+            print(str(env_state))
+            print("tricks_made", env_state.tricks_made)
+            print("declarer", env_state.declarer)
+            print("rewards", rewards)
+            for team in [0,1]:
+                print("team:", team, "all_pass_bid:", (env_state.is_all_pass_bid(team)==True).float().mean().cpu().item())
         return rewards
 
     # simple_duplicate_evaluate MAIN
+    if DEBUG:
+        print("-"*20, "simple_duplicate_evaluate")
     # set eval mode
     actor_model.eval()
     opp_model.eval()
@@ -170,6 +184,8 @@ def simple_duplicate_evaluate(actor_model, opp_model, env_state, config):
 
     # calculate imp
     net_rewards = rewards1 - rewards2
+    if DEBUG:
+        print("="*5, "simple_duplicate_evaluate", "rewards1", rewards1, "rewards2", rewards2, "net_rewards", net_rewards)
     return env_state.score_to_imp(net_rewards)
 
 def roll_out_step(runner_state, actor_model, opp_model, config, temperature=None, always_pass=False, restart_if_done=True):
@@ -202,6 +218,7 @@ def roll_out_step(runner_state, actor_model, opp_model, config, temperature=None
     # preserve
     obs, obs_hash = env_state.observation_480(clone_copy=True)
     partner_hand = env_state.partner_hand
+    is_all_pass_bid = env_state.is_all_pass_bid(0)
 
     next_player(env_state, 1)
     next_player(env_state, 2)
@@ -219,6 +236,7 @@ def roll_out_step(runner_state, actor_model, opp_model, config, temperature=None
         mask,
         pcp,
         partner_hand,
+        is_all_pass_bid,
     )
 
     runner_state = (
@@ -238,26 +256,35 @@ def pairwise_evaluation(config, model_list, load_model_function, play_itself:boo
         m0 = load_model_function(config, trun, p0)
         m1 = load_model_function(config, trun, p1)
         total_rows = eval_dataset.total_rows
+        if ("max_eval_boards" in config) and (config["max_eval_boards"]):
+            total_rows = min(total_rows, config["max_eval_boards"])
         batch_size = config["num_eval_envs"]
         batch_count = total_rows // batch_size
         print("p0", p0)
         print("p1", p1)
         print(f"evaluate_pair: total_rows {total_rows}/batch_size {batch_size} = batch_count {batch_count}")
-        total_rewards = torch.empty(0, device=config["device"])
+        cumulative_imp = torch.empty(0, device=config["device"])
+        env_state = None
         for b in range(batch_count):
             env_state = eval_dataset.next_bidding_state(batch_size)
-            rewards = simple_duplicate_evaluate(m0, m1, env_state, config)
-            total_rewards = torch.cat((total_rewards, rewards))
-            print("total_rewards count=", total_rewards.shape[0], "batch=", b, "average=", rewards.float().mean().item())
-        rewards_avg = total_rewards.float().mean().item()
-        print("rewards_avg", p0, p1, batch_size, rewards_avg)
-        results[p0][p1] = rewards_avg
+            imp = simple_duplicate_evaluate(m0, m1, env_state, config)
+            print("simple_duplicate_evaluate returns", imp.float().mean().item())
+            cumulative_imp = torch.cat((cumulative_imp, imp))
+            print("cumulative_imp count=", cumulative_imp.shape[0], "batch=", b, "average=", cumulative_imp.float().mean().item())
+        cum_imp_avg = cumulative_imp.float().mean().item()
+        print("cum_imp_avg", p0, p1, batch_size, cum_imp_avg)
+        results[p0][p1] = cum_imp_avg
+
+        if env_state is not None:
+            # returns the last state as a string
+            return str(env_state)
+        else:
+            return None
 
     # pairwise_evaluation MAIN
     trun = run.TrainingRun(config)
     eval_dataset = bridge_bidding.make_dataset(config, "dds_eval_file")
     results = defaultdict(dict)
-
     for pair in list(combinations(model_list, 2)):
         print("==== pair", pair)
         evaluate_pair(pair[0], pair[1])
@@ -271,61 +298,87 @@ def pairwise_evaluation(config, model_list, load_model_function, play_itself:boo
 
     return results
 
+def run_tournament(config, tournament_models):
+    def load_model_for_eval(config, trun, model_file_path):
+        """
+        model_file_path is a file_path
+        """
+        # model_name = tournament_models[model_file_path]
+        # if model_name == "KITA_RL_BEST":
+        ext = Path(model_file_path).suffix
+        if ext == ".pkl":
+            return load_sl.load_pnn_model_from_file(config, model_file_path)
+        elif model_file_path.casefold() == MODEL_ALWAYS_PASS.casefold():
+            return models.AlwaysPass().to(config["device"])
+        else:
+            return sl.load_epnn_from_file(config, model_file=model_file_path)
+
+    # run_tournament MAIN
+    print("run_tournament")
+    pprint(tournament_models)
+    model_list = tournament_models.keys()
+    results = pairwise_evaluation(config, model_list, load_model_for_eval, play_itself=PLAY_ITSELF)
+    matrix = {outer: {inner: "" for inner in model_list} for outer in model_list}
+    for p1 in results:
+        for p2 in results[p1]:
+            matrix[p1][p2] = results[p1][p2]
+    print("="*60)
+    print("Evaluation Results (Score = Row - Column)")
+    print("-"*60)
+    print("file,,",",".join(tournament_models.values()))
+    for m in model_list:
+        print(m, ",", tournament_models[m], ",", ",".join(map(str, matrix[m].values())))
+    print("-"*60)
+
+    return results
+
 if __name__ == "__main__":
 
-
+    def load_tournament_models_from_file(tournament_csv):
+        tournament_models = {}
+        with open(tournament_csv, mode='r', newline='', encoding='utf-8') as file:
+            reader = csv.reader(file)
+            # header = next(reader)  # Skip or store the header row
+            for row in reader:
+                if (len(row) == 0):
+                    continue    # ignore blank lines
+                k = row[0]
+                if not k.startswith("#"):
+                    tournament_models[k] = row[1]
+        return tournament_models
 
     # Run simple_duplicate_evaluate
     try:
         if True:
-
-            def run_tournament(tournament_models):
-                def load_model_for_eval(config, trun, model_file_path):
-                    """
-                    model_file_path is a file_path
-                    """
-                    model_name = tournament_models[model_file_path]
-                    if model_name == "KITA_RL_BEST":
-                        return load_sl.load_pnn_model_from_file(config, model_file_path)
-                    else:
-                        return sl.load_epnn_from_file(config, model_file=model_file_path)
-
-                # run_tournament MAIN
-                config = initialize_epnn_rl_config()
-                model_list = tournament_models.keys()
-                results = pairwise_evaluation(config, model_list, load_model_for_eval, play_itself=True)
-                matrix = {outer: {inner: "" for inner in model_list} for outer in model_list}
-                for p1 in results:
-                    for p2 in results[p1]:
-                        matrix[p1][p2] = results[p1][p2]
-                print("="*60)
-                print("Evaluation Results (Score = Row - Column)")
-                print("-"*60)
-                print("file,,",",".join(tournament_models.values()))
-                for m in model_list:
-                    print(m, ",", tournament_models[m], ",", ",".join(map(str, matrix[m].values())))
-                print("-"*60)
-
-            # MAIN
+            # run full tournament
             if len(sys.argv) < 2:
                 raise ValueError("Missing required command-line argument.  "+
                                  "Usage: python evaluation.py tournament.csv")
 
             tournament_csv = sys.argv[1]
             print(f"loading tournament model names from {tournament_csv}")
-            tournament_models = {}
-            with open(tournament_csv, mode='r', newline='', encoding='utf-8') as file:
-                reader = csv.reader(file)
-                # header = next(reader)  # Skip or store the header row
-                for row in reader:
-                    # print(row)
-                    k = row[0]
-                    if not k.startswith("#"):
-                        tournament_models[k] = row[1]
-            print("loaded mode_list")
-            pprint(tournament_models)
+            tournament_models = load_tournament_models_from_file(tournament_csv)
+            config = initialize_epnn_rl_config()
+            run_tournament(config, tournament_models)
 
-            run_tournament(tournament_models)
+        else:
+            # run simple tournament
+            if len(sys.argv) < 2:
+                raise ValueError("Missing required command-line argument.  "+
+                                 "Usage: python evaluation.py tournament.csv")
+
+            tournament_csv = sys.argv[1]
+            print(f"loading tournament model names from {tournament_csv}")
+            tournament_models = load_tournament_models_from_file(tournament_csv)
+            config = initialize_epnn_rl_config()
+            # config["max_eval_boards"] = 1
+            # config["num_eval_envs"] = 1
+            # config["dds_eval_file"] = f"{DATASET_DIR}/dds_binary/test_1_R1.npy"
+            # config["dds_eval_file"] = f"{DATASET_DIR}/dds_binary/test_16_R16.npy"
+            config["dds_eval_file"] = f"{DATASET_DIR}/dds_binary/test_131072_R131072.npy"
+
+            run_tournament(config, tournament_models)
+
 
         if False:
             # if len(sys.argv) < 2:

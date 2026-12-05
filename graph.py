@@ -62,6 +62,7 @@ def plot_rl_training_history(config, loss_info, model_name="", file_name:str=Non
     axs[2].plot(epochs, [d['approx_kl'] for d in loss_info], label='Approx KL', color='orange')
     axs[2].plot(epochs, [d['clipflacs'] for d in loss_info], label='Clip Flacs', color='magenta')
     axs[2].plot(epochs, [d['illegal_action_loss'] for d in loss_info], label='Illegal Action', color='red')
+    axs[2].plot(epochs, [d['bid_pass_pct'] for d in loss_info], label='Bid Pass %', color='blue')
     # minibatch_acceptance is always 1
     # axs[2].plot(epochs, [d['minibatch_acceptance'] for d in loss_info], label='Minibatch Acceptance', color='magenta')
     # good_model_ratio is always 1
@@ -140,6 +141,7 @@ def plot_sl_accuracy(config, correct_cards_per_length, model_name="", title="", 
     axs[0].set_title('Correct Cards')
     axs[0].legend()
     axs[0].grid(True, alpha=0.3)
+    axs[0].set_ylim(bottom=0)
 
     plt.tight_layout()
 

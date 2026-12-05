@@ -7,6 +7,7 @@ from pathlib import Path
 import itertools
 #
 import util
+from bridge_game import Calls
 
 def linear_with_init(input_dim, output_dim, activation, reproducible_test):
     lin = nn.Linear(input_dim, output_dim)
@@ -331,6 +332,21 @@ class EnnPnn(ParameterizedModel):
         # print(f"[Grad Check] ENN Norm: {enn_norm:.6f} ({enn_active_grads}/{enn_param_count} active grads)")
         # print(f"[Grad Check] PNN Norm: {pnn_norm:.6f} ({pnn_active_grads}/{pnn_param_count} active grads)")
         return {"enn_norm": enn_norm, "pnn_norm": pnn_norm}
+
+class AlwaysPass(ParameterizedModel):
+    def __init__(self, input_dim:int=480, action_dim:int=38,
+                 name:Optional[str]=None, param_file:Optional[str]=None,):
+        super(AlwaysPass, self).__init__(name=name, param_file=param_file)
+        target_output = torch.zeros((action_dim), dtype=torch.float64)
+        target_output[Calls.PASS] = 1.0
+        self.linear = nn.Linear(input_dim, action_dim, bias=True)
+        with torch.no_grad():
+            self.linear.weight.zero_()
+            self.linear.bias.copy_(target_output)
+
+    def forward(self, x, mask=None):
+        return self.linear(x.float()), None, None
+
 
 def load_model_from_file(model_file_path):
     try:

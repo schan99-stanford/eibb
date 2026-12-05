@@ -358,7 +358,42 @@ class VectorizedBridgeBiddingState:
         for n in range(self.num_envs):
             k = self._history_len[n]
             print("history", n, ", ".join(map(str, self._full_history[n][:k].tolist())))
-            
+
+    def is_all_pass_bid(self, team: int) -> torch.Tensor:
+        # team=0 -> indices [0, 2]
+        # team=1 -> indices [1, 3]
+        # team_bids = self._full_history[:, team::2, :]
+        # check if all are Calls.Pass or NULL_BID
+        # Returns a 1D boolean tensor of shape [env]
+        # is_all_pass = (team_bids <= 0).all(dim=(1, 2))
+
+        # 1. Create a boolean mask for the chosen team: shape [25000, 48]
+        is_team = (self._full_history[:, :, 0] % 2) == team
+
+        # 2. Check if bids are 0 or -1: shape [25000, 48]
+        is_invalid_bid = (self._full_history[:, :, 1] == 0) | (self._full_history[:, :, 1] == -1)
+
+        # 3. Check if all team entries in each environment have valid bids
+        # If a row belongs to the OTHER team (~is_team), ignore it by treating it as True.
+        # Result shape: [25000] (one True/False per environment)
+        is_all_pass = (is_invalid_bid | ~is_team).all(dim=1)
+        return is_all_pass
+
+    def __format_ddt__(self, env_ddt):
+        plist = []
+        # for pidx, player in enumerate(PLAYER_STR):
+        #     start = pidx * 5
+        #     pddt = env_ddt[start:start+5]
+        #     plist.append(f"player {player}:" + ",".join( f"{denom}={pddt[didx]}" for didx, denom in enumerate(DENOMINATION_STR)))
+        for didx, denom in enumerate(DENOMINATION_STR):
+            start = didx * 4
+            pddt = env_ddt[start:start+4]
+            plist.append(f"denom {denom}:" + ",".join( f"{player}={pddt[pidx]}" for pidx, player in enumerate(PLAYER_STR)))
+        return "\n".join(plist)
+
+    def print_ddt(self):
+        for n in range(self.num_envs):
+            print(self.__format_ddt__(self._ddt[n]))
 
     def score_to_imp(self, net_rewards) -> torch.Tensor:
         # binary search
@@ -518,13 +553,15 @@ class VectorizedBridgeBiddingState:
 
         # Format the Hands (Holder Logic)
         hands_display = self._format_deal(self._holder[env_idx])
-
+        # Format the DDT
+        ddt_str = self.__format_ddt__(self._ddt[env_idx])
         # Assemble the final string
         return (
-            f"--- Environment {env_idx} ---\n"
+            f"--- Environment (env_idx={env_idx}/{self.num_envs}) ---\n"
             f"Phase: {phase} | Next Player: {current_player} | Terminated: {is_terminated}\n"
             f"Auction: {auction_str if auction_str else 'None'}\n"
             f"Hands:\n{hands_display}"
+            f"DDT:\n{ddt_str}"
         )
     
     def __repr__(self, env_idx=0):
@@ -718,7 +755,10 @@ class VectorizedBridgeBiddingState:
 
         # Calculate the flat index for the 2D DDT [num_envs, 20]
         # use arithmetic to map (player, denomination) to 0-19
-        ddt_flat_idx = (declarer.long() * 5) + denomination.long()
+        # [declarer, denomination]
+        # ddt_flat_idx = (declarer.long() * 5) + denomination.long()
+        # [denomination, declarer]
+        ddt_flat_idx = (denomination.long() * 4) + declarer.long()
 
         # Retrieve tricks made using advanced indexing
         # self._ddt: [num_envs, 20(=4 players*5 denominations)]
